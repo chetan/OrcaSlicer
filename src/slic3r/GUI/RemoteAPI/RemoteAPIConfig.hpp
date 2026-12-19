@@ -17,8 +17,7 @@ struct Config
 
     static Config      load();
     void               save() const;
-    // 32 hex chars from std::random_device. Not for cryptographic secrets in
-    // general, but fine for a LAN API token.
+    // 128 random bits from OpenSSL, encoded as hex. Empty if the generator fails.
     static std::string generate_token();
 };
 

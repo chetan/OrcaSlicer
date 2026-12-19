@@ -42,9 +42,22 @@ plate's existing slice. The request cannot set the host or supply a local path.
 The filename is a basename of 7–128 ASCII characters including the lowercase
 `.gcode` suffix. It starts with a letter or digit and can contain letters,
 digits, periods, hyphens, and underscores; consecutive periods are rejected.
-Both flags are optional boolean values defaulting to `false`. Set both to
-`true` only after confirming that the printer and build plate are ready to
-start the print. Trial requests are refused.
+Both flags are optional boolean values defaulting to `false`. For a print
+start, read `printer_send_token` from `GET /status`, confirm that the printer
+and build plate are ready, then send that token back with both flags set to
+`true`:
+
+```json
+{"filename":"part.gcode","start_print":true,"confirm_start":true,"submission_token":"<printer_send_token>"}
+```
+
+Status includes the opaque token when printer sends are enabled and the
+selected slice is eligible for a start. It stays the same while the printer
+configuration, selected plate and slice file generation stay unchanged.
+It contains no printer connection information. Orca consumes it when it queues
+a guarded request, so replaying that request cannot queue another send.
+Upload-only requests can omit the token; if supplied, the same validation
+and single-use rule applies. Trial requests are refused.
 
 OctoPrint, Moonraker, and the first-generation Elegoo Centauri Carbon
 (ElegooLink) are supported for plain G-code. On the Centauri Carbon, a confirmed
@@ -63,7 +76,9 @@ can send the same file again.
 
 Errors return a short `error` code: `400` for invalid JSON or fields, missing
 start confirmation, or a trial request; `403 blocked_by_remote_api_policy` for
-missing opt-in; `409` for a busy slicer/upload queue, a stale or unprintable
+missing opt-in; `409 submission_token_stale` for a missing, changed, or already
+used submission token on a guarded request; `409` also covers a busy
+slicer/upload queue, a stale or unprintable
 slice, a missing slice file, or a missing/unsupported host or export mode;
 `500 send_preparation_failed` if Orca cannot prepare the snapshot; and
 `504 ui_timeout` if the GUI does not reach the enqueue step in time.

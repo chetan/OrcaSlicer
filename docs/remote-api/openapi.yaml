@@ -230,9 +230,12 @@ paths:
         must be idle. Supports plain G-code on OctoPrint, Moonraker and first-generation
         Elegoo Centauri Carbon (ElegooLink). Profiles requiring 3MF or export
         post-processing and requests with X-Orca-Mcp-Trial: 1 are refused.
-        A print start requires both start_print and confirm_start to be true.
-        Check Orca's Print Host Upload Queue and the printer before repeating
-        a request whose result was lost; a repeat after the queue is idle is a new send.
+        A print start requires both start_print and confirm_start to be true
+        and submission_token to be the current printer_send_token from GET /status.
+        Upload-only requests can omit submission_token. If supplied, it must match.
+        A token is valid for one accepted request and only for the printer configuration,
+        selected plate and slice file generation it was issued for.
+        Check Orca's Print Host Upload Queue and the printer if a response was lost.
       requestBody:
         required: true
         content:
@@ -250,6 +253,9 @@ paths:
                   example: part.gcode
                 start_print: { type: boolean, default: false }
                 confirm_start: { type: boolean, default: false }
+                submission_token:
+                  type: string
+                  description: Opaque printer_send_token from status. Required for a confirmed start; consumed when the send is queued.
       responses:
         "202":
           description: Orca queued the send. Printer delivery and print start are unconfirmed.
@@ -268,7 +274,7 @@ paths:
         "403":
           description: "blocked_by_remote_api_policy: opt-in is disabled."
         "409":
-          description: "busy, not_sliced, slice_not_printable, gcode_file_missing, no_print_host, unsupported_print_host, or unsupported_post_processing."
+          description: "submission_token_stale (missing, mismatched, or already used), busy, not_sliced, slice_not_printable, gcode_file_missing, no_print_host, unsupported_print_host, or unsupported_post_processing."
         "500":
           description: "send_preparation_failed."
         "504":
@@ -1057,6 +1063,9 @@ components:
         sensitive_keys_allowed:
           type: boolean
           description: Whether Remote API sensitive edits and printer sends are enabled.
+        printer_send_token:
+          type: string
+          description: Opaque single-use token for the active host and current sliced plate. Omitted when a start is ineligible.
         plates:
           type: object
           description: How many plates the project has and which one is current.

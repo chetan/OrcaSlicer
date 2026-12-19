@@ -5,6 +5,7 @@
 #include "RemoteAPIServer.hpp"
 
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -28,6 +29,7 @@ struct SliceState
 };
 
 class PrinterSendCommit;
+class PrinterSendToken;
 
 class Controller
 {
@@ -199,6 +201,8 @@ private:
     // timeout_s seconds (default 10). Throws std::runtime_error("ui_timeout")
     // on expiry, unless a printer send has already claimed its enqueue.
     nlohmann::json run_on_ui(std::function<nlohmann::json()> fn, int timeout_s = 10, PrinterSendCommit *commit = nullptr);
+
+    std::unique_ptr<PrinterSendToken> m_printer_send_token; // GUI thread only.
 
     mutable std::mutex m_mutex;
     SliceState         m_slice;
