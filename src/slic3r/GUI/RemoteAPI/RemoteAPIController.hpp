@@ -27,6 +27,8 @@ struct SliceState
     nlohmann::json warnings = nlohmann::json::array();
 };
 
+class PrinterSendCommit;
+
 class Controller
 {
 public:
@@ -129,6 +131,7 @@ private:
     Response handle_get_filaments();                        // GET /filaments
     Response handle_slice();
     Response handle_slice_status();
+    Response handle_printer_send(const std::string &body);
     Response handle_slice_cancel();   // F2: POST /slice/cancel - unwedge/abort
     Response handle_load_model(const std::string &body);   // M4a: POST /model
     Response handle_select_preset(const std::string &body); // M4a: PUT /preset
@@ -194,8 +197,8 @@ private:
 
     // Runs fn on the GUI thread, blocks the calling (io) thread up to
     // timeout_s seconds (default 10). Throws std::runtime_error("ui_timeout")
-    // on expiry.
-    nlohmann::json run_on_ui(std::function<nlohmann::json()> fn, int timeout_s = 10);
+    // on expiry, unless a printer send has already claimed its enqueue.
+    nlohmann::json run_on_ui(std::function<nlohmann::json()> fn, int timeout_s = 10, PrinterSendCommit *commit = nullptr);
 
     mutable std::mutex m_mutex;
     SliceState         m_slice;

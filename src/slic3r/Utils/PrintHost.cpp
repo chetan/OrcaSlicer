@@ -11,10 +11,15 @@
 #include <boost/filesystem/operations.hpp>
 #include "libslic3r/LifecycleEvents.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/GUI.hpp"
+#include "slic3r/GUI/I18N.hpp"
 #include <vector>
+#include <atomic>
+#include <mutex>
 #include <thread>
 #include <exception>
 #include <sstream>
+#include <stdexcept>
 #include <boost/log/trivial.hpp>
 #include <boost/filesystem.hpp>
 #include <nlohmann/json.hpp>
@@ -231,6 +236,8 @@ struct PrintHostJobQueue::priv
 
     PrintHostJobQueue *q;
 
+    std::mutex enqueue_mutex;
+    std::atomic<size_t> pending_jobs { 0 };
     Channel<PrintHostJob> channel_jobs;
     Channel<size_t> channel_cancels;
     size_t job_id = 0;
@@ -238,7 +245,7 @@ struct PrintHostJobQueue::priv
     fs::path source_to_remove;
 
     std::thread bg_thread;
-    bool bg_exit = false;
+    std::atomic_bool bg_exit { false };
 
     PrintHostQueueDialog *queue_dialog;
 
@@ -257,6 +264,7 @@ struct PrintHostJobQueue::priv
     void remove_source(const fs::path &path);
     void remove_source();
     void perform_job(PrintHostJob the_job);
+    void enqueue(PrintHostJob job);
 };
 
 PrintHostJobQueue::PrintHostJobQueue(PrintHostQueueDialog *queue_dialog)
@@ -334,23 +342,32 @@ void PrintHostJobQueue::priv::bg_thread_main()
                 % job.printhost->get_host()
                 % job.cancelled;
 
-            if (! job.cancelled) {
-                perform_job(std::move(job));
+            if (!job.cancelled) {
+                try {
+                    perform_job(std::move(job));
+                } catch (...) {
+                    emit_error(_L("The print host job failed. Check the printer before trying again."));
+                }
             }
 
             remove_source();
             job_id++;
+            --pending_jobs;
         }
-    } catch (const std::exception &e) {
-        emit_error(e.what());
+    } catch (...) {
+        BOOST_LOG_TRIVIAL(error) << "The print host queue stopped unexpectedly.";
     }
 
-    // Cleanup leftover files, if any
+    // Reject new work once the worker can no longer accept it.
+    std::lock_guard<std::mutex> lock(enqueue_mutex);
+    bg_exit = true;
     remove_source();
     auto jobs = channel_jobs.lock_rw();
     for (const PrintHostJob &job : *jobs) {
         remove_source(job.upload_data.source_path);
     }
+    jobs->clear();
+    pending_jobs.store(0);
 }
 
 void PrintHostJobQueue::priv::progress_fn(Http::Progress progress, bool &cancel)
@@ -459,16 +476,26 @@ bool PrintHostJobQueue::upload_job(PrintHostJob &job, PrintHost::ProgressFn prog
         fire_lifecycle_event(LifecycleEvent::UploadStarted, ctx);
     }
 
+    const bool headless = job.upload_data.single_attempt;
+    const std::string safe_error = headless ? _u8L("The print host job failed. Check the printer before trying again.") : std::string{};
+    if (headless) {
+        // The transport can receive a host response that echoes credentials.
+        error_fn = [report = std::move(error_fn), safe_error](wxString) { report(GUI::from_u8(safe_error)); };
+        info_fn = [](wxString, wxString) {};
+    }
+
     bool success = false;
     std::string error;
     // A throwing upload must not stop the worker, or later jobs would stay queued forever.
     try {
         success = job.printhost->upload(std::move(job.upload_data), std::move(progress_fn), error_fn, std::move(info_fn));
     } catch (const std::exception &e) {
-        error = e.what();
+        error = headless ? safe_error : e.what();
         error_fn(error);
     }
 
+    if (headless && !success)
+        error = safe_error;
     {
         LifecycleEventContext ctx;
         ctx.name  = upload_filename;
@@ -499,11 +526,39 @@ void PrintHostJobQueue::priv::perform_job(PrintHostJob the_job)
     }
 }
 
+void PrintHostJobQueue::priv::enqueue(PrintHostJob job)
+{
+    start_bg_thread();
+    queue_dialog->append_job(job);
+    ++pending_jobs;
+    try {
+        channel_jobs.push(std::move(job));
+    } catch (...) {
+        --pending_jobs;
+        throw;
+    }
+}
+
 void PrintHostJobQueue::enqueue(PrintHostJob job)
 {
-    p->start_bg_thread();
-    p->queue_dialog->append_job(job);
-    p->channel_jobs.push(std::move(job));
+    std::lock_guard<std::mutex> lock(p->enqueue_mutex);
+    if (p->bg_exit)
+        throw std::runtime_error("The print host queue is stopped.");
+    p->enqueue(std::move(job));
+}
+
+bool PrintHostJobQueue::enqueue_if_idle(PrintHostJob job)
+{
+    std::lock_guard<std::mutex> lock(p->enqueue_mutex);
+    if (p->bg_exit || busy())
+        return false;
+    p->enqueue(std::move(job));
+    return true;
+}
+
+bool PrintHostJobQueue::busy() const
+{
+    return p->pending_jobs.load() != 0;
 }
 
 void PrintHostJobQueue::cancel(size_t id)

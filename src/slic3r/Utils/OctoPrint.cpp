@@ -206,6 +206,11 @@ bool OctoPrint::test_with_resolved_ip(wxString &msg) const
 
 bool OctoPrint::test(wxString& msg) const
 {
+    return test_with_host(msg, false);
+}
+
+bool OctoPrint::test_with_host(wxString& msg, bool single_attempt) const
+{
     // Since the request is performed synchronously here,
     // it is ok to refer to `msg` from within the closure
     const char *name = get_name();
@@ -217,13 +222,20 @@ bool OctoPrint::test(wxString& msg) const
     // Here we do not have to add custom "Host" header - the url contains host filled by user and libCurl will set the header by itself.
     auto http = Http::get(std::move(url));
     set_auth(http);
+    http.follow_redirects(!single_attempt);
+    if (single_attempt)
+        http.tls_verify(true);
     http.on_error([&](std::string body, std::string error, unsigned status) {
-            BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error getting version: %2%, HTTP %3%, body: `%4%`") % name % error % status % body;
+            if (!single_attempt) {
+                BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error getting version: %2%, HTTP %3%, body: `%4%`") % name % error % status % body;
+            }
             res = false;
             msg = format_error(body, error, status);
         })
         .on_complete([&, this](std::string body, unsigned) {
-            BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: Got version: %2%") % name % body;
+            if (!single_attempt) {
+                BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: Got version: %2%") % name % body;
+            }
 
             try {
                 std::stringstream ss(body);
@@ -277,6 +289,9 @@ bool OctoPrint::upload(PrintHostUpload upload_data, ProgressFn prorgess_fn, Erro
 #ifndef WIN32
     return upload_inner_with_host(std::move(upload_data), prorgess_fn, error_fn, info_fn);
 #else
+    if (upload_data.single_attempt)
+        return upload_inner_with_host(std::move(upload_data), prorgess_fn, error_fn, info_fn);
+
     std::string host = Http::get_host_from_url(m_host);
 
     // decide what to do based on m_host - resolve hostname or upload to ip
@@ -416,7 +431,8 @@ bool OctoPrint::upload_inner_with_host(PrintHostUpload upload_data, ProgressFn p
     // If test fails, test_msg_or_host_ip contains the error message.
     // Otherwise on Windows it contains the resolved IP address of the host.
     wxString test_msg_or_host_ip;
-    if (!test(test_msg_or_host_ip)) {
+    const bool connected = upload_data.single_attempt ? test_with_host(test_msg_or_host_ip, true) : test(test_msg_or_host_ip);
+    if (!connected) {
         error_fn(std::move(test_msg_or_host_ip));
         return false;
     }
@@ -468,6 +484,9 @@ bool OctoPrint::upload_after_test_with_host(PrintHostUpload upload_data, Progres
         % (plateindex.empty() ? "-" : plateindex);
 
     auto http = Http::post(std::move(url));
+    http.follow_redirects(!upload_data.single_attempt);
+    if (upload_data.single_attempt)
+        http.tls_verify(true);
 #ifdef WIN32
     // "Host" header is necessary here. In the workaround above (two mDNS..) we have got IP address from test connection and subsituted it into "url" variable.
     // And when creating Http object above, libcurl automatically includes "Host" header from address it got.
@@ -487,10 +506,14 @@ bool OctoPrint::upload_after_test_with_host(PrintHostUpload upload_data, Progres
         http.form_add("plateindex", plateindex);
     http.form_add_file("file", upload_data.source_path.string(), upload_filename.string())
         .on_complete([&](std::string body, unsigned status) {
-            BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: File uploaded: HTTP %2%: %3%") % name % status % body;
+            if (!upload_data.single_attempt) {
+                BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: File uploaded: HTTP %2%: %3%") % name % status % body;
+            }
         })
         .on_error([&](std::string body, std::string error, unsigned status) {
-            BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error uploading file: %2%, HTTP %3%, body: `%4%`") % name % error % status % body;
+            if (!upload_data.single_attempt) {
+                BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error uploading file: %2%, HTTP %3%, body: `%4%`") % name % error % status % body;
+            }
             error_fn(format_error(body, error, status));
             res = false;
         })

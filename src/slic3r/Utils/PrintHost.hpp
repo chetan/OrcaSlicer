@@ -43,6 +43,9 @@ struct PrintHostUpload
     // Some extended parameters for different upload methods.
     std::map<std::string, std::string> extended_info;
 
+    // Headless requests must avoid interactive address selection, redirects and fallback writes.
+    bool single_attempt { false };
+
     // Safe accessor for an extended_info entry; returns `def` when the key is absent.
     std::string extended(const std::string &key, const std::string &def = {}) const
     {
@@ -153,6 +156,8 @@ public:
     PrintHostJobQueue& operator=(PrintHostJobQueue &&other) = delete;
 
     void enqueue(PrintHostJob job);
+    bool enqueue_if_idle(PrintHostJob job);
+    bool busy() const;
     void cancel(size_t id);
 
     // Uploads the job, firing UploadStarted and a matching UploadFinished. An exception thrown by

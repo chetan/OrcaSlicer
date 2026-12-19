@@ -69,18 +69,21 @@ struct UploadEvents
     std::vector<LifecycleEvent>   events;
     std::vector<LifecycleEvtCode> codes;
     std::vector<std::string>      errors;
+    std::vector<std::string>      lifecycle_messages;
     bool                          uploaded{false};
 
-    explicit UploadEvents(std::unique_ptr<PrintHost> host)
+    explicit UploadEvents(std::unique_ptr<PrintHost> host, bool single_attempt = false)
     {
         set_lifecycle_hook_fn([this](LifecycleEvent event, const LifecycleEventContext& ctx) {
             events.push_back(event);
             codes.push_back(ctx.code);
+            lifecycle_messages.push_back(ctx.msg);
         });
 
         PrintHostJob job;
         job.printhost               = std::move(host);
         job.upload_data.source_path = "plate.gcode";
+        job.upload_data.single_attempt = single_attempt;
         try {
             uploaded = PrintHostJobQueue::upload_job(job, [](Http::Progress, bool&) {},
                                                      [this](wxString error) { errors.push_back(error.ToStdString()); },
@@ -132,6 +135,8 @@ struct MoonrakerUpload
     http::status upload_status = http::status::created;
     http::status start_status  = http::status::ok;
     std::string  upload_reply  = "{}";
+    bool single_attempt = false;
+    bool redirected = false;
     std::string  multipart;
     std::vector<std::string> starts;
     std::vector<std::string> errors;
@@ -152,6 +157,7 @@ struct MoonrakerUpload
             data.extended_info["plateindex"] = plate;
         data.upload_path = data.use_3mf ? "job.gcode.3mf" : "job.gcode";
         data.post_action = action;
+        data.single_attempt = single_attempt;
         const ScopedTemporaryFile file;
         boost::filesystem::ofstream(file.path()) << "; test upload\n";
         data.source_path = file.path();
@@ -186,6 +192,11 @@ private:
                 multipart = request.body();
                 reply.result(upload_status);
                 reply.body() = upload_reply;
+                if (upload_status == http::status::temporary_redirect)
+                    reply.set(http::field::location, "/redirected");
+            } else if (request.target() == "/redirected") {
+                redirected = true;
+                reply.result(http::status::ok);
             } else if (request.method() == http::verb::post && request.target() == "/printer/print/start") {
                 starts.push_back(request.body());
                 reply.result(start_status);
@@ -237,6 +248,28 @@ TEST_CASE("The Moonraker print host skips a separate start for started or queued
     REQUIRE(job.send("7"));
     CHECK_THAT(job.multipart, Catch::Matchers::ContainsSubstring("name=\"print\"\r\n\r\ntrue\r\n"));
     CHECK(job.starts.empty());
+}
+
+TEST_CASE("A headless Moonraker send never issues a fallback start", "[PrintHost][Moonraker][PrinterSend]")
+{
+    MoonrakerUpload job;
+    job.single_attempt = true;
+    job.upload_reply = GENERATE("{}", "not JSON", R"({"print_started":false,"print_queued":false})");
+    CHECK_FALSE(job.send(""));
+    CHECK_THAT(job.multipart, Catch::Matchers::ContainsSubstring("name=\"print\"\r\n\r\ntrue\r\n"));
+    CHECK(job.starts.empty());
+    CHECK(job.errors.size() == 1);
+}
+
+TEST_CASE("A headless print host upload does not follow redirects", "[PrintHost][Moonraker][PrinterSend]")
+{
+    MoonrakerUpload job;
+    job.single_attempt = true;
+    job.upload_status = http::status::temporary_redirect;
+    CHECK_FALSE(job.send(""));
+    CHECK_FALSE(job.redirected);
+    CHECK(job.starts.empty());
+    REQUIRE(job.errors.size() == 1);
 }
 
 TEST_CASE("The Moonraker print host reports upload and fallback start failures", "[PrintHost][Moonraker]")
@@ -520,6 +553,16 @@ TEST_CASE("An upload that throws still finishes with an error", "[PrintHost][Lif
     CHECK(run.errors == std::vector<std::string>{"reply could not be read"});
     CHECK(run.events == std::vector<LifecycleEvent>{LifecycleEvent::UploadStarted, LifecycleEvent::UploadFinished});
     CHECK(run.codes == std::vector<LifecycleEvtCode>{LifecycleEvtCode::Ok, LifecycleEvtCode::Error});
+}
+
+TEST_CASE("A headless upload hides exception text from the queue and lifecycle observers", "[PrintHost][PrinterSend]")
+{
+    const UploadEvents run(std::make_unique<ThrowingPrintHost>(), true);
+    CHECK_FALSE(run.uploaded);
+    REQUIRE(run.errors.size() == 1);
+    REQUIRE(run.lifecycle_messages.size() == 2);
+    CHECK_THAT(run.errors.front(), !Catch::Matchers::ContainsSubstring("reply could not be read"));
+    CHECK_THAT(run.lifecycle_messages.back(), !Catch::Matchers::ContainsSubstring("reply could not be read"));
 }
 
 TEST_CASE("A successful upload finishes without an error", "[PrintHost][LifecycleEvents]")

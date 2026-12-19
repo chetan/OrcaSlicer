@@ -57,6 +57,7 @@ protected:
     std::string m_cafile;
     bool        m_ssl_revoke_best_effort;
 
+    bool test_with_host(wxString &msg, bool single_attempt) const;
     void set_auth(Http &http) const;
     std::string make_url(const std::string &path) const;
     bool start_print(wxString &error_msg, const std::string &filename, const std::string &plateindex) const;

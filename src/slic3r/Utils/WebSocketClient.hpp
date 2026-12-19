@@ -20,8 +20,8 @@
 class WebSocketClient {
 public:
 //服务器是ws://echo.websocket.org:80/websocket
-    WebSocketClient():
-    resolver_(ioc_), ws_(ioc_),is_connect(false) {
+    explicit WebSocketClient(bool quiet = false):
+    resolver_(ioc_), ws_(ioc_), is_connect(false), quiet_(quiet) {
 
     }
 
@@ -33,7 +33,8 @@ public:
             // Close the WebSocket connection
             ws_.close(boost::beast::websocket::close_code::normal);
         } catch (const std::exception& e) {
-            std::cerr << "Error: " << e.what() << std::endl;
+            if (!quiet_)
+                std::cerr << "Error: " << e.what() << std::endl;
         }
     }
     void connect(const std::string& host, const std::string& port, const std::string& path="/"){
@@ -85,6 +86,7 @@ private:
     boost::asio::ip::tcp::resolver resolver_;
     boost::beast::websocket::stream<boost::asio::ip::tcp::socket> ws_;
     bool is_connect;
+    bool quiet_;
 };
 
 // int main() {

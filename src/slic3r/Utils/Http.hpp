@@ -127,6 +127,7 @@ public:
 	// shared client for compatibility with self-signed print hosts; opt in for any
 	// request carrying authentication credentials or sensitive user data.
 	Http& tls_verify(bool enable);
+	Http& follow_redirects(bool enable);
 
 	Http& form_clear();
 	// Add a HTTP multipart form field

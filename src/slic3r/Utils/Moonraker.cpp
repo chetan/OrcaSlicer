@@ -60,6 +60,11 @@ void Moonraker::set_auth(Http &http) const
 
 bool Moonraker::test(wxString &msg) const
 {
+    return test_with_host(msg, false);
+}
+
+bool Moonraker::test_with_host(wxString &msg, bool single_attempt) const
+{
     //ORCA: Moonraker's /server/info returns
     //          { "result": { "klippy_state": "ready|startup|shutdown|error|disconnected", ... } }
     //      We treat the connection as healthy as long as the envelope is valid and `klippy_state`
@@ -75,14 +80,21 @@ bool Moonraker::test(wxString &msg) const
 
     auto http = Http::get(std::move(url));
     set_auth(http);
+    http.follow_redirects(!single_attempt);
+    if (single_attempt)
+        http.tls_verify(true);
     http.on_error([&](std::string body, std::string error, unsigned status) {
-        BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error getting server info: %2%, HTTP %3%, body: `%4%`")
-            % name % error % status % body;
+        if (!single_attempt) {
+            BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error getting server info: %2%, HTTP %3%, body: `%4%`")
+                % name % error % status % body;
+        }
         res = false;
         msg = format_error(body, error, status);
     })
     .on_complete([&](std::string body, unsigned) {
-        BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: /server/info body: %2%") % name % body;
+        if (!single_attempt) {
+            BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: /server/info body: %2%") % name % body;
+        }
         try {
             std::stringstream ss(body);
             pt::ptree ptree;
@@ -97,7 +109,9 @@ bool Moonraker::test(wxString &msg) const
                 msg = _L("The host responded but it doesn't look like Moonraker (missing result.klippy_state).");
                 return;
             }
-            BOOST_LOG_TRIVIAL(info) << boost::format("%1%: klippy_state = %2%") % name % (*klippy_state);
+            if (!single_attempt) {
+                BOOST_LOG_TRIVIAL(info) << boost::format("%1%: klippy_state = %2%") % name % (*klippy_state);
+            }
         } catch (const std::exception &ex) {
             res = false;
             msg = GUI::format_wxstr(_L("Could not parse Moonraker server response: %s"), ex.what());
@@ -226,7 +240,7 @@ bool Moonraker::upload(PrintHostUpload upload_data, ProgressFn progress_fn, Erro
     // /printer/print/start. When both are false (no job queue, a non-G-code upload,
     // or a server that ignores `print`) we fall back to the explicit start below.
     wxString test_msg;
-    if (!test(test_msg)) {
+    if (!test_with_host(test_msg, upload_data.single_attempt)) {
         error_fn(std::move(test_msg));
         return false;
     }
@@ -262,13 +276,18 @@ bool Moonraker::upload(PrintHostUpload upload_data, ProgressFn progress_fn, Erro
 
     auto http = Http::post(std::move(url));
     set_auth(http);
+    http.follow_redirects(!upload_data.single_attempt);
+    if (upload_data.single_attempt)
+        http.tls_verify(true);
     http.form_add("root", root);
     if (!plateindex.empty())
         http.form_add("plateindex", plateindex);
     http.form_add("print", want_start ? "true" : "false");
     http.form_add_file("file", upload_data.source_path.string(), upload_filename.string())
         .on_complete([&](std::string body, unsigned status) {
-            BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: upload HTTP %2%: %3%") % name % status % body;
+            if (!upload_data.single_attempt) {
+                BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: upload HTTP %2%: %3%") % name % status % body;
+            }
             try {
                 std::stringstream ss(body);
                 pt::ptree ptree;
@@ -289,22 +308,28 @@ bool Moonraker::upload(PrintHostUpload upload_data, ProgressFn progress_fn, Erro
                     //ORCA: fallback if the server response omits item.path (older Moonraker, or
                     //      a buddy-fork that returns a slimmer envelope). Use the original filename.
                     uploaded_path = upload_filename.string();
-                    BOOST_LOG_TRIVIAL(warning) << boost::format(
-                        "%1%: upload response missing item.path, falling back to original filename `%2%`")
-                        % name % uploaded_path;
+                    if (!upload_data.single_attempt) {
+                        BOOST_LOG_TRIVIAL(warning) << boost::format(
+                            "%1%: upload response missing item.path, falling back to original filename `%2%`")
+                            % name % uploaded_path;
+                    }
                 }
                 moonraker_started_print = ptree.get<bool>("print_started", false) ||
                                           ptree.get<bool>("print_queued", false);
             } catch (const std::exception &ex) {
-                BOOST_LOG_TRIVIAL(warning) << boost::format(
-                    "%1%: could not parse upload response (%2%); falling back to original filename")
-                    % name % ex.what();
+                if (!upload_data.single_attempt) {
+                    BOOST_LOG_TRIVIAL(warning) << boost::format(
+                        "%1%: could not parse upload response (%2%); falling back to original filename")
+                        % name % ex.what();
+                }
                 uploaded_path = upload_filename.string();
             }
         })
         .on_error([&](std::string body, std::string error, unsigned status) {
-            BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error uploading to %2%: %3%, HTTP %4%, body: `%5%`")
-                % name % url % error % status % body;
+            if (!upload_data.single_attempt) {
+                BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error uploading to %2%: %3%, HTTP %4%, body: `%5%`")
+                    % name % url % error % status % body;
+            }
             error_fn(format_error(body, error, status));
             result = false;
         })
@@ -322,6 +347,13 @@ bool Moonraker::upload(PrintHostUpload upload_data, ProgressFn progress_fn, Erro
 
     if (!result)
         return false;
+
+    // A headless send may not attempt another start when the first request's
+    // result is ambiguous (older firmware, proxy, or malformed response).
+    if (want_start && upload_data.single_attempt && !moonraker_started_print) {
+        error_fn(_L("Moonraker did not confirm a print start or queue entry. Check the printer before trying again."));
+        return false;
+    }
 
     // Fallback only when Moonraker neither started nor queued the print. If the
     // printer cannot start it, the error from this request is what the user sees.

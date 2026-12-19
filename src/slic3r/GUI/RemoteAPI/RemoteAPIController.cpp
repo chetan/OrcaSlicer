@@ -6,6 +6,11 @@
 #include "McpSettingLabel.hpp"
 #include "McpPanel.hpp"
 #include "McpText.hpp"
+#include "PrinterSend.hpp"
+#include "libslic3r/Config.hpp"
+#include "libslic3r/Utils.hpp"
+#include "slic3r/Utils/PrintHost.hpp"
+#include <wx/filename.h>
 #include "libslic3r/LocalesUtils.hpp" // string_to_double_decimal_point: std::stod reads "0.5" as 0 in a decimal-comma UI
 #include "UiTaskGate.hpp"
 #include "ConfigRange.hpp"
@@ -726,7 +731,7 @@ void Controller::set_backup_in_progress(bool v) { ui_gate().backup(v); }
 
 bool Controller::backup_in_progress() { return ui_gate().backup_active(); }
 
-nlohmann::json Controller::run_on_ui(std::function<nlohmann::json()> fn, int timeout_s)
+nlohmann::json Controller::run_on_ui(std::function<nlohmann::json()> fn, int timeout_s, PrinterSendCommit *commit)
 {
     auto task       = std::make_shared<UiTask>();
     task->promise   = std::make_shared<std::promise<nlohmann::json>>();
@@ -740,7 +745,10 @@ nlohmann::json Controller::run_on_ui(std::function<nlohmann::json()> fn, int tim
     task->schedule();
     if (future.wait_for(std::chrono::seconds(timeout_s)) != std::future_status::ready) {
         task->cancelled->store(true);
-        throw std::runtime_error("ui_timeout");
+        if (!commit || commit->cancel())
+            throw std::runtime_error("ui_timeout");
+        // The GUI already claimed the enqueue. Wait for its result instead of
+        // returning a timeout that could leave a queued start behind.
     }
     return future.get(); // rethrows GUI-side exceptions
 }
@@ -794,7 +802,7 @@ Response Controller::handle_status()
             {"plates", {{"count", plates.get_plate_count()}, {"current", plates.get_curr_plate_index()}}},
             {"app_version", SoftFever_VERSION},
             {"api_version", "1.0"},
-            {"capabilities", {"status", "config", "slice", "events", "model", "preset", "gcode", "objects", "arrange", "orient", "object_config", "slice_breakdown", "plate_render", "sensitive_key_policy", "plates", "printer_slots", "project", "preset_slot", "activity", "filament_slots", "bambu_ams", "preset_temperature_check", "bambu_status", "printer_select", "object_cut", "modifiers", "plate_name", "layer_gcode", "calibration", "render_camera"}},
+            {"capabilities", {"status", "config", "slice", "events", "model", "preset", "gcode", "objects", "arrange", "orient", "object_config", "slice_breakdown", "plate_render", "sensitive_key_policy", "plates", "printer_slots", "project", "preset_slot", "activity", "filament_slots", "bambu_ams", "preset_temperature_check", "bambu_status", "printer_send", "printer_select", "object_cut", "modifiers", "plate_name", "layer_gcode", "calibration", "render_camera"}},
             {"sensitive_keys_allowed", sensitive_writes_allowed()},
             {"project_file_changes_allowed", project_file_changes_allowed()},
             {"project", plater->get_project_filename().ToUTF8().data()},
@@ -3109,6 +3117,126 @@ Response Controller::handle_delete_preset(const std::string &body)
         return { 409, r };
     }
     return { 200, r };
+}
+
+Response Controller::handle_printer_send(const std::string &body)
+{
+    const PrinterSendRequest request = PrinterSendRequest::parse(body);
+    if (request.error)
+        return {400, {{"error", request.error}}};
+
+    auto commit = std::make_shared<PrinterSendCommit>();
+    nlohmann::json result = run_on_ui([request, commit]() -> nlohmann::json {
+        if (!sensitive_writes_allowed())
+            return {{"error", "blocked_by_remote_api_policy"}};
+
+        auto &app = wxGetApp();
+        Plater *plater = app.plater();
+        if (!plater || !app.preset_bundle || McpActions::restoring() || plater->is_loading_project())
+            return {{"error", "busy"}};
+
+        auto &process = plater->background_process();
+        auto &queue = app.printhost_job_queue();
+        if (process.running() || process.is_export_scheduled() || process.is_upload_scheduled() ||
+            plater->is_background_process_slicing() || plater->is_background_process_update_scheduled() ||
+            !plater->get_ui_job_worker().is_idle() || queue.busy())
+            return {{"error", "busy"}};
+
+        PartPlate *plate = plater->get_partplate_list().get_curr_plate();
+        if (!plate || plater->only_gcode_mode() || plater->using_exported_file() ||
+            !plate->is_slice_result_valid())
+            return {{"error", "not_sliced"}};
+        if (plate->is_apply_result_invalid() || !plate->is_slice_result_ready_for_export())
+            return {{"error", "slice_not_printable"}};
+        const auto *slice = plate->get_slice_result();
+        if (!slice || slice->filename.empty())
+            return {{"error", "not_sliced"}};
+        if (request.start_print && slice->conflict_result.has_value())
+            return {{"error", "slice_not_printable"}};
+
+        try {
+            // Same edited printer preset as the legacy Send dialog, never a host supplied by the caller.
+            auto &config = app.preset_bundle->printers.get_edited_preset().config;
+            const auto *host = config.option<ConfigOptionString>("print_host");
+            if (!host || boost::algorithm::trim_copy(host->value).empty())
+                return {{"error", "no_print_host"}};
+            const auto *type = config.option<ConfigOptionEnum<PrintHostType>>("host_type");
+            const auto *use_3mf = config.option<ConfigOptionBool>("use_3mf");
+            const bool elegoo = type && type->value == htElegooLink &&
+                                config.opt_string("printer_model") == "Elegoo Centauri Carbon";
+            const bool supported = elegoo || (type && (type->value == htOctoPrint || type->value == htMoonraker));
+            const auto &address = host->value;
+            if (!supported || plater->printer_technology() != ptFFF || app.preset_bundle->is_bbl_vendor() ||
+                (use_3mf && use_3mf->value) || address.find_first_of("@?#\\ \t\r\n") != std::string::npos ||
+                (address.find("://") != std::string::npos &&
+                 !boost::starts_with(address, "http://") && !boost::starts_with(address, "https://")))
+                return {{"error", "unsupported_print_host"}};
+            const Print *print = plate->fff_print();
+            if (!print)
+                return {{"error", "not_sliced"}};
+            const auto &print_config = print->full_print_config();
+            const auto *scripts = print_config.option<ConfigOptionStrings>("post_process");
+            const auto *pipeline_plugins = print_config.option<ConfigOptionStrings>("slicing_pipeline_plugin");
+            if ((scripts && !scripts->values.empty()) || (pipeline_plugins && !pipeline_plugins->values.empty()))
+                return {{"error", "unsupported_post_processing"}};
+
+            PrintHostJob job(&config);
+            if (job.empty() || (request.start_print &&
+                               !job.printhost->get_post_upload_actions().has(PrintHostPostUploadAction::StartPrint)))
+                return {{"error", "unsupported_print_host"}};
+
+            // Queue a private snapshot, so selecting/editing/reslicing a plate or
+            // deleting the queued file does not change the G-code being sent.
+            namespace fs = boost::filesystem;
+            const auto source = into_path(wxString::FromUTF8(slice->filename));
+            boost::system::error_code ec;
+            if (!fs::is_regular_file(fs::symlink_status(source, ec)) || ec)
+                return {{"error", "gcode_file_missing"}};
+            const auto size = fs::file_size(source, ec);
+            if (ec || size == 0)
+                return {{"error", "gcode_file_missing"}};
+            const auto temp = into_path(wxFileName::CreateTempFileName("orca-printer-send-"));
+            if (temp.empty())
+                return {{"error", "send_preparation_failed"}};
+            ScopeGuard cleanup([&temp] {
+                boost::system::error_code ec;
+                fs::remove(temp, ec);
+            });
+            if (!fs::copy_file(source, temp, fs::copy_options::overwrite_existing, ec))
+                return {{"error", "send_preparation_failed"}};
+
+            job.upload_data.source_path = temp;
+            job.upload_data.upload_path = fs::path(request.filename);
+            job.upload_data.single_attempt = true;
+            if (request.start_print)
+                job.upload_data.post_action = PrintHostPostUploadAction::StartPrint;
+            if (request.start_print && elegoo) {
+                job.upload_data.extended_info = {
+                    {"bedType", std::to_string(static_cast<int>(plate->get_bed_type(true)))},
+                    {"timeLapse", "0"}, {"heatedBedLeveling", "0"}
+                };
+            }
+
+            nlohmann::json accepted = {{"status", "queued"}, {"filename", request.filename},
+                                       {"start_print", request.start_print}};
+            if (!commit->claim() || !queue.enqueue_if_idle(std::move(job)))
+                return {{"error", "busy"}};
+            cleanup.reset(); // The queue owns the snapshot now.
+            return accepted;
+        } catch (const std::exception &) {
+            // Host configuration and local file paths may be in exception messages.
+            return {{"error", "send_preparation_failed"}};
+        }
+    }, 10, commit.get());
+
+    if (!result.contains("error"))
+        return {202, result};
+    const auto &error = result.at("error");
+    if (error == "blocked_by_remote_api_policy")
+        return {403, result};
+    if (error == "send_preparation_failed")
+        return {500, result};
+    return {409, result};
 }
 
 // M4a: GET /api/v1/gcode  -> raw G-code of the current plate's last successful slice
@@ -6877,6 +7005,11 @@ Response Controller::dispatch_route(const Request &req)
         if (McpActions::restoring())
             return { 409, {{"error", "busy"}, {"detail", "the user is restoring"}} };
         if (is("GET", "/api/v1/status"))        return handle_status();
+        if (is("POST", "/api/v1/printer/send")) {
+            if (req.trial)
+                return {400, {{"error", "trial_not_allowed"}}};
+            return handle_printer_send(req.body);
+        }
         if (is("GET", "/api/v1/user_changes"))  return handle_user_changes(t);
         // The MCP panel's timeline, in the shape the panel gets (read-only: records nothing).
         if (is("GET", "/api/v1/activity"))

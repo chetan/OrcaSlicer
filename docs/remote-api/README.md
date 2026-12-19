@@ -27,6 +27,47 @@ its port. Changes to the port or LAN setting while it runs say they apply when P
 > Binding to the LAN exposes live control of your slicer to every machine on the
 > network. Keep the token secret and prefer localhost unless you need remote access.
 
+## Sending a plate to a print host
+
+`POST /api/v1/printer/send` requires the API token and **Allow script, G-code and
+connection edits** in Remote API preferences. `GET /status` advertises
+`printer_send` and reports the preference as `sensitive_keys_allowed`.
+Orca uses the current printer preset's configured print host and the selected
+plate's existing slice. The request cannot set the host or supply a local path.
+
+```json
+{"filename":"part.gcode","start_print":false,"confirm_start":false}
+```
+
+The filename is a basename of 7–128 ASCII characters including the lowercase
+`.gcode` suffix. It starts with a letter or digit and can contain letters,
+digits, periods, hyphens, and underscores; consecutive periods are rejected.
+Both flags are optional boolean values defaulting to `false`. Set both to
+`true` only after confirming that the printer and build plate are ready to
+start the print. Trial requests are refused.
+
+OctoPrint, Moonraker, and the first-generation Elegoo Centauri Carbon
+(ElegooLink) are supported for plain G-code. On the Centauri Carbon, a confirmed
+start uses the plate's bed type and leaves timelapse and heated-bed leveling off
+(the Send dialog's defaults). Profiles that require uploading a 3MF or
+post-processing with a script or a slicing-pipeline plugin must use the
+interactive Send dialog.
+
+`202 {"status":"queued","filename":"part.gcode","start_print":false}`
+means Orca accepted a snapshot into **Window → Print Host Upload Queue**.
+`start_print` echoes the requested action. The response does not confirm
+printer delivery or a print start; check the upload queue and the printer.
+Orca does not auto-retry sends. If the response is lost, verify the queue and
+printer before making another request. A new request after the queue is idle
+can send the same file again.
+
+Errors return a short `error` code: `400` for invalid JSON or fields, missing
+start confirmation, or a trial request; `403 blocked_by_remote_api_policy` for
+missing opt-in; `409` for a busy slicer/upload queue, a stale or unprintable
+slice, a missing slice file, or a missing/unsupported host or export mode;
+`500 send_preparation_failed` if Orca cannot prepare the snapshot; and
+`504 ui_timeout` if the GUI does not reach the enqueue step in time.
+
 ## Authentication
 
 - **HTTP:** send the header `X-Api-Token: <token>` on every request. Missing/wrong
@@ -54,6 +95,7 @@ Base URL: `http://<host>:13130/api/v1`
 | POST | `/slice` | Start slicing the current plate |
 | GET | `/slice/status` | Current/last slice state + stats + warnings |
 | POST | `/slice/cancel` | Stop a running slice, or clear a stuck `slicing` state |
+| POST | `/printer/send` | Queue the current sliced plate for the configured print host; optionally request a print start |
 | GET | `/gcode` | The G-code of the current plate's last slice (`409` until it is sliced) |
 | POST | `/model` | Load a model file (`{"path"}`; .stl, .obj, .3mf geometry, .step/.stp) onto the plate |
 | GET | `/objects` | Objects on the bed: id, name, size, position, rotation, scale, bounding box, plate |

@@ -42,6 +42,7 @@ protected:
     // Upload half of upload_inner_with_resolved_ip(), for callers that already ran the test.
     bool upload_after_test_with_resolved_ip(PrintHostUpload upload_data, ProgressFn prorgess_fn, ErrorFn error_fn, InfoFn info_fn, const boost::asio::ip::address& resolved_addr) const;
 #endif
+    bool test_with_host(wxString &msg, bool single_attempt) const;
     virtual bool validate_version_text(const boost::optional<std::string> &version_text) const;
     virtual bool upload_inner_with_host(PrintHostUpload upload_data, ProgressFn prorgess_fn, ErrorFn error_fn, InfoFn info_fn) const;
     // Upload half of upload_inner_with_host(), for callers that already ran test().

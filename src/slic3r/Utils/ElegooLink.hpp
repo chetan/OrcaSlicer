@@ -62,15 +62,15 @@ protected:
     bool elegoo_test_with_resolved_ip(wxString& curl_msg) const;
 #endif
 private:
-    bool elegoo_test(wxString& curl_msg) const;
+    bool elegoo_test(wxString& curl_msg, bool single_attempt = false) const;
     bool elegoo_cc2_test(wxString& curl_msg) const;
     bool print(WebSocketClient&  client,
                std::string       timeLapse,
                std::string       heatedBedLeveling,
                std::string       bedType,
-               const std::string filename, ErrorFn error_fn) const;
+               const std::string filename, ErrorFn error_fn, bool single_attempt) const;
     bool checkResult(WebSocketClient&  client,
-               ErrorFn           error_fn) const;
+               ErrorFn           error_fn, bool single_attempt) const;
 
     bool loopUpload(std::string url, PrintHostUpload upload_data,
                     ProgressFn        prorgess_fn,
@@ -93,7 +93,7 @@ private:
                     size_t            length,
                     ProgressFn        prorgess_fn,
                     ErrorFn           error_fn,
-                    InfoFn            info_fn) const;
+                    InfoFn            info_fn, bool single_attempt) const;
     bool uploadPartCC2(Http&                           http,
                        const std::string&             host_header,
                        const std::string&             token,

@@ -2671,7 +2671,8 @@ void PreferencesDialog::create_remote_api_page(wxBoxSizer* sizer_page, int v_gap
            "the printer connection and its credentials, the printer model or the output "
            "filename format. These can run commands on this computer or the printer, and an "
            "AI agent can be steered by text it reads, so change them here in OrcaSlicer "
-           "instead. Writing back a value that is already set is always allowed."),
+           "instead. Writing back a value that is already set is always allowed. This option "
+           "also lets the API send a sliced plate to the configured print host."),
         "remote_api_allow_sensitive");
     g_sizer->Add(item_sensitive);
 

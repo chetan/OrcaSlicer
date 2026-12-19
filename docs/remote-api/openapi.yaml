@@ -220,6 +220,59 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SliceStatus" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /printer/send:
+    post:
+      summary: Queue the current plate's sliced G-code for the active print host
+      operationId: sendPrinterGcode
+      description: |
+        Requires Allow script, G-code and connection edits in Remote API preferences.
+        The current plate must have a valid slice and slicing, export and upload
+        must be idle. Supports plain G-code on OctoPrint, Moonraker and first-generation
+        Elegoo Centauri Carbon (ElegooLink). Profiles requiring 3MF or export
+        post-processing and requests with X-Orca-Mcp-Trial: 1 are refused.
+        A print start requires both start_print and confirm_start to be true.
+        Check Orca's Print Host Upload Queue and the printer before repeating
+        a request whose result was lost; a repeat after the queue is idle is a new send.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [filename]
+              properties:
+                filename:
+                  type: string
+                  minLength: 7
+                  maxLength: 128
+                  pattern: '^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]*\.gcode$'
+                  example: part.gcode
+                start_print: { type: boolean, default: false }
+                confirm_start: { type: boolean, default: false }
+      responses:
+        "202":
+          description: Orca queued the send. Printer delivery and print start are unconfirmed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, filename, start_print]
+                properties:
+                  status: { type: string, enum: [queued] }
+                  filename: { type: string, example: part.gcode }
+                  start_print: { type: boolean, description: Whether a print start was requested. }
+        "400":
+          description: "invalid_json, bad_request, bad_filename, start_confirmation_required, or trial_not_allowed."
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: "blocked_by_remote_api_policy: opt-in is disabled."
+        "409":
+          description: "busy, not_sliced, slice_not_printable, gcode_file_missing, no_print_host, unsupported_print_host, or unsupported_post_processing."
+        "500":
+          description: "send_preparation_failed."
+        "504":
+          description: "ui_timeout: Orca did not enqueue the send."
   /events:
     get:
       summary: WebSocket event stream (upgrade)
@@ -1000,7 +1053,10 @@ components:
         capabilities:
           type: array
           items: { type: string }
-          example: [status, config, slice, events, plates, project]
+          example: [status, config, slice, events, plates, project, printer_send]
+        sensitive_keys_allowed:
+          type: boolean
+          description: Whether Remote API sensitive edits and printer sends are enabled.
         plates:
           type: object
           description: How many plates the project has and which one is current.

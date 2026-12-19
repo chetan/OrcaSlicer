@@ -492,7 +492,7 @@ namespace Slic3r {
         return lookup_cc2_serial_impl(m_printerModel, m_host, m_apikey);
     }
 
-    bool ElegooLink::elegoo_test(wxString& msg) const{
+    bool ElegooLink::elegoo_test(wxString& msg, bool single_attempt) const{
 
     const char *name = get_name();
     bool res = true;
@@ -500,13 +500,20 @@ namespace Slic3r {
     // Here we do not have to add custom "Host" header - the url contains host filled by user and libCurl will set the header by itself.
     auto http = Http::get(std::move(url));
     set_auth(http);
+    http.follow_redirects(!single_attempt);
+    if (single_attempt)
+        http.tls_verify(true);
     http.on_error([&](std::string body, std::string error, unsigned status) {
-            BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error getting version: %2%, HTTP %3%, body: `%4%`") % name % error % status % body;
+            if (!single_attempt) {
+                BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error getting version: %2%, HTTP %3%, body: `%4%`") % name % error % status % body;
+            }
             res = false;
             msg = format_error(body, error, status);
         })
         .on_complete([&, this](std::string body, unsigned) {
-            BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: Got version: %2%") % name % body;
+            if (!single_attempt) {
+                BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: Got version: %2%") % name % body;
+            }
             // Check if the response contains "ELEGOO" in any case.
             // This is a simple check to see if the response is from an ElegooLink server.
             std::regex re("ELEGOO", std::regex::icase);
@@ -754,7 +761,7 @@ namespace Slic3r {
         }
 
         wxString legacy_msg;
-        if(!elegoo_test(legacy_msg)){
+        if(!elegoo_test(legacy_msg, upload_data.single_attempt)){
             error_fn(std::move(printer_type == ElegooPrinterType::Other ? octoprint_msg : legacy_msg));
             return false;
         }
@@ -793,7 +800,7 @@ namespace Slic3r {
     }
     bool ElegooLink::uploadPart(Http &http,std::string md5,std::string uuid,std::string path,
                                 std::string filename,size_t filesize,size_t offset,size_t length,
-                                ProgressFn  prorgess_fn,ErrorFn error_fn,InfoFn info_fn)const
+                                ProgressFn  prorgess_fn,ErrorFn error_fn,InfoFn info_fn,bool single_attempt)const
     {
         const char* name   = get_name();
         bool        result = false;
@@ -805,7 +812,9 @@ namespace Slic3r {
             .form_add("TotalSize", std::to_string(filesize))
             .form_add_file("File", path, filename, offset, length)
             .on_complete([&](std::string body, unsigned status) {
-                BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: File uploaded: HTTP %2%: %3%") % name % status % body;
+                if (!single_attempt) {
+                    BOOST_LOG_TRIVIAL(debug) << boost::format("%1%: File uploaded: HTTP %2%: %3%") % name % status % body;
+                }
                 if (status == 200) {
                     try {
                         pt::ptree          root;
@@ -827,7 +836,9 @@ namespace Slic3r {
                             error_fn(wxString::FromUTF8(error_message));
                         }
                     } catch (...) {
-                        BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error parsing response: %2%") % name % body;
+                        if (!single_attempt) {
+                            BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error parsing response: %2%") % name % body;
+                        }
                         error_fn(_L("Error parsing response"));
                     }
                 } else {
@@ -835,8 +846,10 @@ namespace Slic3r {
                 }
             })
             .on_error([&](std::string body, std::string error, unsigned status) {
-                BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error uploading file: %2%, HTTP %3%, body: `%4%`") % name % error % status %
-                                                body;
+                if (!single_attempt) {
+                    BOOST_LOG_TRIVIAL(error) << boost::format("%1%: Error uploading file: %2%, HTTP %3%, body: `%4%`") % name % error % status %
+                                                    body;
+                }
                 error_fn(format_error(body, error, status));
             })
             .on_progress([&](Http::Progress progress, bool& cancel) {
@@ -882,6 +895,9 @@ namespace Slic3r {
         bbl_calc_md5(source_path, md5);
 
         auto        http   = Http::post(url);
+        http.follow_redirects(!upload_data.single_attempt);
+        if (upload_data.single_attempt)
+            http.tls_verify(true);
 #ifdef WIN32
         // "Host" header is necessary here. In the workaround above (two mDNS..) we have got IP address from test connection and subsituted
         // it into "url" variable. And when creating Http object above, libcurl automatically includes "Host" header from address it got.
@@ -911,7 +927,7 @@ namespace Slic3r {
                     Http::Progress p(0, 0, size, i * MAX_UPLOAD_PACKAGE_LENGTH + progress.ulnow, progress.buffer);
                     progress_fn(p, cancel);
                 },
-                error_fn, info_fn);
+                error_fn, info_fn, upload_data.single_attempt);
             if (!res) {
                 break;
             }
@@ -921,7 +937,7 @@ namespace Slic3r {
             if (upload_data.post_action == PrintHostPostUploadAction::StartPrint) {
                 // connect to websocket, since the upload is successful, the file will be printed
                 std::string     wsUrl = Http::get_host_from_url(m_host);
-                WebSocketClient client;
+                WebSocketClient client(upload_data.single_attempt);
                 try {
                     client.connect(wsUrl, "3030", "/websocket");
                 } catch (std::exception& e) {
@@ -944,10 +960,10 @@ namespace Slic3r {
                 bedType           = upload_data.extended_info["bedType"];
                 
                 std::this_thread::sleep_for(std::chrono::seconds(1));
-                if (checkResult(client, error_fn)) {
+                if (checkResult(client, error_fn, upload_data.single_attempt)) {
                     // send print command
                     std::this_thread::sleep_for(std::chrono::seconds(1));
-                    res = print(client, timeLapse, heatedBedLeveling, bedType, upload_filename, error_fn);
+                    res = print(client, timeLapse, heatedBedLeveling, bedType, upload_filename, error_fn, upload_data.single_attempt);
                 }else{
                     res = false;
                 }
@@ -1103,6 +1119,9 @@ namespace Slic3r {
     #ifndef WIN32
         return upload_inner_with_host(std::move(upload_data), prorgess_fn, error_fn, info_fn);
     #else
+        if (upload_data.single_attempt)
+            return upload_inner_with_host(std::move(upload_data), prorgess_fn, error_fn, info_fn);
+
         std::string host = Http::get_host_from_url(m_host);
 
         // decide what to do based on m_host - resolve hostname or upload to ip
@@ -1166,7 +1185,8 @@ namespace Slic3r {
                            std::string       heatedBedLeveling,
                            std::string       bedType,
                            const std::string filename,
-                           ErrorFn           error_fn) const
+                           ErrorFn           error_fn,
+                           bool              single_attempt) const
     {
 
         // convert bedType to 0 or 1, 0 is PTE, 1 is PC
@@ -1204,15 +1224,19 @@ namespace Slic3r {
                                             "From":1
                                         }
                                     })";
-                    std::cout << "send: " << jsonString << std::endl;
-                    BOOST_LOG_TRIVIAL(info) << "start print, param: " << jsonString;
+                    if (!single_attempt) {
+                        std::cout << "send: " << jsonString << std::endl;
+                        BOOST_LOG_TRIVIAL(info) << "start print, param: " << jsonString;
+                    }
                     client.send(jsonString);
                     // wait 30s
                     auto start_time = std::chrono::steady_clock::now();
                     do{
                         std::string response = client.receive();
-                        std::cout << "Received: " << response << std::endl;
-                        BOOST_LOG_TRIVIAL(info) << "Received: " << response;
+                        if (!single_attempt) {
+                            std::cout << "Received: " << response << std::endl;
+                            BOOST_LOG_TRIVIAL(info) << "Received: " << response;
+                        }
 
                         //sample response
                         // {"Id":"979d4C788A4a78bC777A870F1A02867A","Data":{"Cmd":128,"Data":{"Ack":1},"RequestID":"5223de52cc7642ae8d7924f9dd46f6ad","MainboardID":"1c7319d30105041800009c0000000000","TimeStamp":1735032553},"Topic":"sdcp/response/1c7319d30105041800009c0000000000"}  
@@ -1222,12 +1246,16 @@ namespace Slic3r {
 
                         auto data = root.get_child_optional("Data");
                         if(!data){
-                            BOOST_LOG_TRIVIAL(info) << "wait for start print response";
+                            if (!single_attempt) {
+                                BOOST_LOG_TRIVIAL(info) << "wait for start print response";
+                            }
                             continue;
                         }
                         auto cmd = data->get_optional<int>("Cmd");
                         if(!cmd){
-                            BOOST_LOG_TRIVIAL(info) << "wait for start print response";
+                            if (!single_attempt) {
+                                BOOST_LOG_TRIVIAL(info) << "wait for start print response";
+                            }
                             continue;
                         }
                         if(*cmd == ElegooLinkCommand::ELEGOO_START_PRINT){
@@ -1290,15 +1318,17 @@ namespace Slic3r {
                         error_fn(_L("Start print timeout"));
                     }
             } catch (const std::exception& e) {
-                std::cerr << "Error: " << e.what() << std::endl;
-                BOOST_LOG_TRIVIAL(error) << "start print error: " << e.what();
+                if (!single_attempt) {
+                    std::cerr << "Error: " << e.what() << std::endl;
+                    BOOST_LOG_TRIVIAL(error) << "start print error: " << e.what();
+                }
                 error_fn(_L("Start print failed") +"\n" +GUI::from_u8(e.what()));
                 res=false;
             }
         return res;
     }
 
-    bool ElegooLink::checkResult(WebSocketClient& client, ErrorFn error_fn) const
+    bool ElegooLink::checkResult(WebSocketClient& client, ErrorFn error_fn, bool single_attempt) const
     {
         bool res = true;
         // create a random UUID generator
@@ -1326,8 +1356,10 @@ namespace Slic3r {
                                             "From":1
                                         }
                                     })";
-            std::cout << "send: " << jsonString << std::endl;
-            BOOST_LOG_TRIVIAL(info) << "start print, param: " << jsonString;
+            if (!single_attempt) {
+                std::cout << "send: " << jsonString << std::endl;
+                BOOST_LOG_TRIVIAL(info) << "start print, param: " << jsonString;
+            }
             bool needWrite = true;
             // wait 60s
             auto start_time = std::chrono::steady_clock::now();
@@ -1337,8 +1369,10 @@ namespace Slic3r {
                     needWrite = false;
                 }
                 std::string response = client.receive();
-                std::cout << "Received: " << response << std::endl;
-                BOOST_LOG_TRIVIAL(info) << "Received: " << response;
+                if (!single_attempt) {
+                    std::cout << "Received: " << response << std::endl;
+                    BOOST_LOG_TRIVIAL(info) << "Received: " << response;
+                }
                 pt::ptree          root;
                 std::istringstream is(response);
                 pt::read_json(is, root);
@@ -1368,8 +1402,10 @@ namespace Slic3r {
                 error_fn(_L("Start print timeout"));
             }
         } catch (const std::exception& e) {
-            std::cerr << "Error: " << e.what() << std::endl;
-            BOOST_LOG_TRIVIAL(error) << "start print error: " << e.what();
+            if (!single_attempt) {
+                std::cerr << "Error: " << e.what() << std::endl;
+                BOOST_LOG_TRIVIAL(error) << "start print error: " << e.what();
+            }
             error_fn(_L("Start print failed") + "\n" + GUI::from_u8(e.what()));
             res = false;
         }
