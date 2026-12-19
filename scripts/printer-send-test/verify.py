@@ -113,8 +113,25 @@ def verify():
             "start_print": True,
             "confirm_start": True,
         }
-        request(route, start, (200, 202))
+        token = request("status")["printer_send_token"]
+        assert token and request("status")["printer_send_token"] == token
+        for invalid in (
+            start,
+            {
+                **start,
+                "submission_token": ("a" if token[0] != "a" else "b") + token[1:],
+            },
+        ):
+            assert request(route, invalid, (409,))["error"] == "submission_token_stale"
+        start["submission_token"] = token
+        request(route, start, (202,))
         wait_for(lambda: count("start") == 1, "confirmed start")
+        wait_for(
+            lambda: request("status").get("printer_send_token") != token,
+            "consumed confirmation remained valid",
+        )
+        replay = request(route, start, (409,))
+        assert replay["error"] in {"busy", "submission_token_stale"}, replay
         rows = records()
         uploads = [row for row in rows if row["event"] == "upload_complete"]
         assert [row["filename"] for row in uploads] == [
