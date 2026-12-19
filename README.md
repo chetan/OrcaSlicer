@@ -1,3 +1,5 @@
+> **Printer submission fork.** This branch adds `POST /api/v1/printer/send` to OrcaSlicer 2.5.4. [Build the Docker image](docker/README.md) and use the matching [Python MCP server](https://github.com/chetan/orcaslicer-mcp/tree/feature/printer-send). The upstream downloads below omit this feature. The default action uploads the current slice. Starting a print requires explicit confirmation and can move and heat the printer. A submitted job cannot be undone from the MCP panel.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="doc/images/readme/logo-horizontal-dark.svg">
